@@ -7,6 +7,8 @@ import re
 from collections import Counter
 from datetime import datetime, timezone
 
+from mitre_mapper import map_mitre, map_killchain
+
 log = logging.getLogger("cert.analyzer")
 
 SEVERITY_LEVELS = [
@@ -39,45 +41,6 @@ IOC_PATTERNS = {
     "Exposed credential": r"(?i)(?:password|passwd|secret|api[_-]?key|access[_-]?token|bearer)[\s:=]+[^\s&\"']{4,}",
     "Offensive tool": r"(?i)\b(?:beacon|meterpreter|cobalt.?strike|mimikatz|bloodhound|sharphound|lazagne|reverse.?shell)\b",
     "Suspicious port": r"\b(?:4444|1337|31337|6666|6667|9001|4445|5555|9999)\b",
-}
-
-MITRE_KEYWORDS = {
-    "brute force": ("T1110", "Brute Force"),
-    "password spray": ("T1110.003", "Password Spraying"),
-    "sql injection": ("T1190", "Exploit Public-Facing Application"),
-    "exploit": ("T1190", "Exploit Public-Facing Application"),
-    "xss": ("T1059.007", "JavaScript"),
-    "scan": ("T1046", "Network Service Discovery"),
-    "lateral movement": ("T1021", "Remote Services"),
-    "smb": ("T1021.002", "SMB/Windows Admin Shares"),
-    "rdp": ("T1021.001", "Remote Desktop Protocol"),
-    "ssh": ("T1021.004", "SSH"),
-    "exfiltration": ("T1041", "Exfiltration Over C2 Channel"),
-    "phishing": ("T1566", "Phishing"),
-    "powershell": ("T1059.001", "PowerShell"),
-    "beacon": ("T1071", "Application Layer Protocol"),
-    "command and control": ("T1071", "Application Layer Protocol"),
-    "mimikatz": ("T1003", "OS Credential Dumping"),
-    "persistence": ("T1098", "Account Manipulation"),
-    "registry": ("T1547.001", "Registry Run Keys / Startup Folder"),
-    "scheduled task": ("T1053.005", "Scheduled Task"),
-    "wget": ("T1105", "Ingress Tool Transfer"),
-    "curl": ("T1105", "Ingress Tool Transfer"),
-    "ransomware": ("T1486", "Data Encrypted for Impact"),
-    "ddos": ("T1498", "Network Denial of Service"),
-    "privilege escalation": ("T1068", "Exploitation for Privilege Escalation"),
-    "kerberoast": ("T1558.003", "Kerberoasting"),
-    "pass the hash": ("T1550.002", "Pass the Hash"),
-}
-
-KILLCHAIN = {
-    "Reconnaissance": ["scan", "recon", "nmap", "enumeration", "probe"],
-    "Weaponization": ["exploit", "payload", "shellcode", "malware", "obfuscat"],
-    "Delivery": ["phishing", "attachment", "download", "upload"],
-    "Exploitation": ["sql injection", "xss", "rce", "code execution", "vulnerability", "cve-", "zero day", "traversal"],
-    "Installation": ["persistence", "registry", "scheduled task", "backdoor", "implant"],
-    "Command & Control": ["beacon", "c2", "cobalt strike", "meterpreter", "reverse shell", "command and control"],
-    "Actions on Target": ["exfiltration", "lateral movement", "credential dump", "mimikatz", "ransomware", "encrypt", "pivot"],
 }
 
 CMD_PATTERNS = [
@@ -248,37 +211,9 @@ def shannon_entropy(text):
     return round(-sum(c / n * math.log2(c / n) for c in counts.values()), 3)
 
 
-# ══ MITRE / Kill chain ══════════════════════════════════════════════════════
+# ══ Recommandations ═════════════════════════════════════════════════════════
 
-def map_mitre(text, iocs, has_b64):
-    found = {}
-    for kw, (tid, name) in MITRE_KEYWORDS.items():
-        if re.search(r"\b" + re.escape(kw), text):
-            found[tid] = name
-    if "PowerShell encoded" in iocs or "Remote download" in iocs:
-        found["T1059.001"] = "PowerShell"
-    if has_b64:
-        found["T1027"] = "Obfuscated Files or Information"
-    if "SQL Injection" in iocs or "CVE" in iocs:
-        found["T1190"] = "Exploit Public-Facing Application"
-    if "Exposed credential" in iocs:
-        found["T1078"] = "Valid Accounts"
-    if "JWT" in iocs:
-        found["T1528"] = "Steal Application Access Token"
-    return [{"id": t, "name": n,
-             "url": "https://attack.mitre.org/techniques/" + t.replace(".", "/") + "/"}
-            for t, n in sorted(found.items())]
-
-
-def map_killchain(text):
-    out = []
-    for stage, kws in KILLCHAIN.items():
-        hits = sorted({k for k in kws if re.search(r"\b" + re.escape(k), text)})
-        out.append({"stage": stage, "active": bool(hits), "keywords": hits})
-    return out
-
-
-def recommendations(score, iocs, b64, mitre_ids):
+def recommendations(score, iocs, b64, mitre):
     recs = []
     if score >= 8:
         recs += [
@@ -302,8 +237,13 @@ def recommendations(score, iocs, b64, mitre_ids):
         recs.append("Submit decoded payloads to a sandbox (ANY.RUN, VirusTotal).")
     if "Exposed credential" in iocs:
         recs.append("Rotate exposed credentials and revoke active sessions.")
-    if mitre_ids:
-        recs.append("Map detections to the ATT&CK techniques listed in the report to check coverage.")
+    if mitre:
+        strong = [t["id"] for t in mitre if t.get("confidence") in ("High", "Medium")]
+        if strong:
+            recs.append("Validate these ATT&CK techniques against the evidence and check detection "
+                        "coverage: " + ", ".join(strong[:6]) + ".")
+        else:
+            recs.append("Only low-confidence ATT&CK hints were found; do not rely on them without manual review.")
     return recs
 
 
@@ -415,13 +355,14 @@ def analyse(client, oid):
         if r.get("id") != oid]
 
     payload, top_payloads = build_payload_text(events, flows)
-    combined = " ".join([off.get("description") or "", " ".join(map(str, categories)), payload]).lower()
     iocs = extract_iocs(payload)
     b64 = decode_base64(payload)
     commands = extract_commands(payload)
     entropy = shannon_entropy(payload)
-    mitre = map_mitre(combined, iocs, bool(b64))
-    chain = map_killchain(combined)
+
+    # Nouveau : mapping ATT&CK basé sur des preuves (texte + IOC + comportement)
+    mitre = map_mitre(off, events, flows, rules, iocs, b64, payload)
+    chain = map_killchain(mitre)
 
     score = risk_score(off)
     sev, sev_desc = severity_label(off.get("magnitude"))
